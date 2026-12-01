@@ -355,7 +355,7 @@ gas limit, not a contract limit.)
 | Parameter | What it is | Status |
 |---|---|---|
 | **Royalty bps** | The ERC-2981 royalty rate in basis points (e.g. 1000 = 10%). Paid to pixel's wallet `0x4f9883c7331ba59a56360ffa3c332e0bc09029fc` on every secondary sale. | **DECIDED — 1500 bps (15%), set by pixel 2026-11-17.** Pass 1500 as `_royaltyBps` at deploy. The tests use 1000 bps as a placeholder only. |
-| **Mint price (wei)** | The $7 mint price converted to ETH. The contract takes wei, not dollars — no exchange rate is hardcoded anywhere. | Pixel sets the ETH figure at deploy time, from the ETH price that day. Owner can re-price later with `setMintPrice`. |
+| **Mint price (wei)** | The $7 mint price converted to ETH. The contract takes wei, not dollars — no exchange rate is hardcoded anywhere. | Pixel sets the ETH figure at deploy time, from the ETH price that day. Owner can re-price later with `setMintPrice`. **v3 deployed at 3985515497961694 wei.** |
 | **Base URI** | The metadata service's per-token route. `tokenURI(id)` is `{baseURI}{id}`, and the base URI is set to the deployed metadata service's metadata route — `https://pixeldregsz-cmyk.github.io/aped-metadata/metadata/` (live since 2026-11-18; static launch mode on GitHub Pages) — so each token's URI is the service's per-token route for that ID. The JSON served there carries the token's portrait as a per-token `ipfs://<CID>` pointer (the filename→CID mapping is `~/workspace/mutant-fleet/out/image-cids.json`, bound into the service; see the "CID binding" section of the metadata service README). | Set at deploy; owner can change it later with `setBaseURI`. |
 | **Agent base URI** | The metadata service's AGENT-route base — `https://pixeldregsz-cmyk.github.io/aped-metadata/agent/` (live since 2026-11-18, same static deployment). The agentURI recorded with the Adapter at mint-time registration is `{agentBaseURI}{tokenId}`: the route serving the token's ERC-8004 agent file (which mirrors the token's ERC-721T profile), on a link the project controls so the agent metadata can be updated without touching the chain (Prem's suggestion, 2026-11-17). | Constructor parameter `_agentBaseURI`. May be deployed empty — the recorded agentURI then falls back to the token's metadata route (`{baseURI}{tokenId}`) — and set later with `setAgentBaseURI`. For agentURIs to point at the agent file from the first mint, set it before the mint opens. |
 | **ERC-8004 registry address** | The ERC-8004 Identity Registry on Base. The Adapter is configured against this registry — its registrations return registry agentIds — and registration names it in the token's ERC-721T agent-registration key. Like the Adapter, it must be set before the mint opens for identities to be filed at mint. | Constructor parameter `_agentRegistry`. **Verified on Base 2026-11-18:** `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` — bytecode present and its `name()` returns "AgentIdentity". May be deployed as `address(0)` and set later with `setAgentRegistry`. |
@@ -365,7 +365,21 @@ Fixed in code (not parameters): supply cap 444, the ERC-6551 registry and
 implementation addresses above, royalty receiver and proceeds payout =
 pixel's wallet `0x4f9883c7331ba59a56360ffa3c332e0bc09029fc`.
 
-## Deploy sequence (when pixel gives the word — not before)
+## Deploy sequence — the original plan, and what actually happened
+
+**What actually happened (2026-11-30):** the live v3 deployment ran
+from the project deployer account with ownership transferred to
+pixel's wallet at the end of the sequence: SeaDrop allowed, creator
+payout set to pixel, the 30 reserve apes minted, the public drop
+stage set on SeaDrop, every value read back and verified, ownership
+transferred last. Before mainnet, the identical sequence plus
+stranger mints through SeaDrop passed 18/18 on a Base mainnet fork.
+Explorer source verification is still outstanding (Blockscout
+submissions stalled; the BaseScan badge needs an API key) — the
+source of record is this repo. Step 8's token launch is **paused**
+on pixel's ruling (2026-11-30: no token plans right now); the mint
+stands alone until he restarts it. The plan below is kept as the
+historical record it was written as.
 
 1. Pixel decides the parameters in the table above.
 2. Confirm the final cast: all 444 portraits finished, token assignment and
@@ -421,7 +435,15 @@ npm install
 npx hardhat test
 ```
 
-43 tests, all passing. They cover: mint closed by default and rejecting
+43 tests. **Currency note (2026-11-30):** this suite was written
+against the pre-v3 source and has not been re-run against the v3
+source in this repo; its mock ERC-6551 registry still carries the
+old (wrong) registry signature, so the mock-suite results do not
+describe the live contract. The operative verification for v3 is
+the Base mainnet fork rehearsal (18/18, including mints through the
+real SeaDrop) and the on-chain reads recorded in the Deployment
+history section. The coverage list below describes what the suite
+was written to check: mint closed by default and rejecting
 mints; owner-only mint toggle; exact-price charging (underpay and
 wrong-quantity payment revert); owner re-pricing; the 444 cap (444 mint
 fine, 445th reverts); ERC-6551 account creation at mint with the address
@@ -482,6 +504,11 @@ address key present with exactly the token's ERC-6551 account bytes
 after a direct mint, after a reserve mint, and after a SeaDrop mint,
 and the mint writing the agent-registration key naming the
 registry (ERC-7930) and the issued agentId with the value `"1"`.
+
+One further note on the SeaDrop-door items above: they describe the
+legacy multi-recipient overload's test design. v3's SeaDrop path —
+`mintSeaDrop(address, uint256)` called by the real SeaDrop contract —
+is verified by the fork rehearsal, not by this suite.
 
 Local-test note: for SeaDrop, a test signer stands in as the allowed
 SeaDrop caller (allowlisted via `updateAllowedSeaDrop`); no real
