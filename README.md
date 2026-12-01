@@ -374,9 +374,11 @@ payout set to pixel, the 30 reserve apes minted, the public drop
 stage set on SeaDrop, every value read back and verified, ownership
 transferred last. Before mainnet, the identical sequence plus
 stranger mints through SeaDrop passed 18/18 on a Base mainnet fork.
-Explorer source verification is still outstanding (Blockscout
-submissions stalled; the BaseScan badge needs an API key) — the
-source of record is this repo. Step 8's token launch is **paused**
+Source verification: the v3 contract is verified on Sourcify with an
+**exact match** (creation and runtime, verified 2026-11-30, match ID
+60356103), and Sourcify has pushed the verification to Blockscout;
+direct Blockscout submissions from our network were Cloudflare-walled
+and the BaseScan badge still needs an API key. Step 8's token launch is **paused**
 on pixel's ruling (2026-11-30: no token plans right now); the mint
 stands alone until he restarts it. The plan below is kept as the
 historical record it was written as.
