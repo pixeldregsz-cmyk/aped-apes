@@ -4,10 +4,49 @@
 agent apes on Base, built on the same chassis as the live SwampAgentsV2
 (ERC-721 + ERC-6551 + ERC-8004). Design source: `../BUILD-BOOK.md` §1, §2, §7.
 
-**Status: DEPLOYED to Base mainnet 2026-11-18.
-Contract: `0x916A50f2d7374d56C3964eFb706F10909fFeEF01`. Owner: the
-project wallet. Mint phase: Closed — the mint opens only when the
-project sets a date and opens a phase.**
+**Status: LIVE on Base mainnet — v3, deployed 2026-11-30.
+Contract: `0x8baf3fe97cbffa5c4055b77a71de4194c55a8121`. Owner: pixel's
+wallet `0x4f9883c7331ba59a56360ffa3c332e0bc09029fc`. The public drop
+stage is live on SeaDrop (price 3985515497961694 wei, 10 per wallet,
+stage runs one year from 2026-11-30). OpenSea collection:
+https://opensea.io/collection/aped-199156882**
+
+## Deployment history — read this before comparing addresses
+
+Three deployments exist. Only v3 is the live collection contract.
+
+- **v1 — `0x916A50f2d7374d56C3964eFb706F10909fFeEF01` (2026-11-18).
+  BRICKED, abandoned.** It was compiled against a wrong ERC-6551
+  registry interface, so every mint path reverted. It holds no tokens
+  and can never mint. Any document naming this address as the live
+  contract is out of date.
+- **v2 — `0xDd347825cabEBAc727eCbD6AA085db4793D3B186` (2026-11-30).
+  Closed first striking of 30.** The 6551 interface was fixed and the
+  owner's 30 reserve apes were minted to his wallet, but v2 lacks the
+  full SeaDrop configuration surface, so no OpenSea drop can ever run
+  on it. Its mint is permanently closed; the 30 pieces are a closed
+  gift set the owner hands out by direct transfer. OpenSea:
+  https://opensea.io/collection/aped-886998841
+- **v3 — `0x8baf3fe97cbffa5c4055b77a71de4194c55a8121` (2026-11-30).
+  THE live contract.** Same design as v2 plus the complete SeaDrop
+  token surface (see the SeaDrop section). The same 30 reserve IDs
+  were re-minted to the owner, the drop stage is set on SeaDrop, and
+  the remaining 414 are the public mint. The source in this repo is
+  v3's source. Before mainnet, v3's full drop flow was rehearsed
+  end-to-end on a Base mainnet fork against the real SeaDrop
+  contract (18/18 checks, including stranger mints through SeaDrop
+  and the per-wallet cap reverting the 11th mint).
+
+## Royalties — the 15% and the 10% are different numbers
+
+- **Collection royalty: 15%.** Set in the contract (ERC-2981,
+  1500 bps, receiver = pixel's wallet). Verify on-chain:
+  `royaltyInfo(1, 10000)` on the v3 contract returns the owner's
+  wallet and `1500`.
+- **OpenSea's 10% is not the royalty.** It is OpenSea's own fee on
+  primary drop sales, taken through SeaDrop (the stage's
+  `feeBps` = 1000, paid to OpenSea's fee recipient). Secondary-sale
+  royalty remains 15% wherever the marketplace honours ERC-2981.
 
 ## What the contract does
 
@@ -122,17 +161,18 @@ project sets a date and opens a phase.**
   `~/workspace/mutant-fleet/out/image-cids.json`.
 - **Proceeds.** Mint payments accumulate in the contract; `withdraw()`
   (owner-only) sends the full balance to pixel's wallet.
-- **Owner reserve — 15 pieces for pixel himself.** `reserveMint(tokenId)`
+- **Owner reserve — 30 pieces for pixel himself.** `reserveMint(tokenId)`
   (owner-only) designates one specific token ID as reserved and mints it
   to pixel's wallet (the payout / royalty address) at no charge, creating
   its ERC-6551 account exactly as a public mint does. It works whether or
-  not the public mint is open. The cap is 15 reserve mints ever
-  (`MAX_RESERVE`); a 16th reverts. Which IDs are reserved is pixel's pick
+  not the public mint is open. The cap is 30 reserve mints ever
+  (`MAX_RESERVE`); a 31st reverts. Which IDs are reserved is pixel's pick
   at call time — no ID is hardcoded. Reserve mints count toward the 444
   cap and the public mint skips reserved (and already-minted) IDs,
   handing out the lowest available ID, so at full reserve the public
-  supply is **429** and the combined total can never pass 444. Added
-  2026-11-17 on pixel's order.
+  supply is **414** and the combined total can never pass 444. Added
+  2026-11-17 on pixel's order; cap raised 15 → 30 on his ruling
+  2026-11-30.
 - **Whitelist — enforced on-chain.** During the Whitelist phase only
   allowlisted wallets can mint, at the same mint price, up to a per-wallet
   cap (`wlPerWallet`, default 1, owner-settable via `setWlPerWallet`).
@@ -159,20 +199,31 @@ contract is the engine underneath. OpenSea's SeaDrop contract collects
 the buyer's payment, applies the drop's phases and allowlist, and calls
 `mintSeaDrop` on this contract to issue the tokens.
 
-**What this contract exposes** (declared locally as `ISeaDropToken`;
-`supportsInterface` reports its ERC-165 interface ID):
+**What this contract exposes** (the full SeaDrop token surface;
+`supportsInterface` reports the standard SeaDrop token interface ID
+`0x1890fe8e`):
 
-- `mintSeaDrop(minter, feeRecipient, mintRecipients, mintQuantities)`
-  (payable) — callable only by a SeaDrop contract the owner has allowed.
-  Mints each quantity to the matching recipient through the same internal
-  path as the direct mint: lowest available unreserved ID, the 444 cap
-  across all mint paths combined, and an ERC-6551 account created per
-  token. Payment must cover `mintPrice × total quantity` — a floor, not
-  exact equality, because SeaDrop forwards value after its own fee
-  handling (the direct `mint()` keeps its exact-payment rule).
+- `mintSeaDrop(address minter, uint256 quantity)` — the signature
+  SeaDrop 1.0 actually calls; callable only by a SeaDrop contract the
+  owner has allowed. Mints through the same internal path as the direct
+  mint: lowest available unreserved ID, the 444 cap across all mint
+  paths combined, and an ERC-6551 account created per token. SeaDrop
+  collects the buyer's payment itself and pays the creator payout
+  address from its own balance, so this call carries no value.
+- `getMintStats(address minter)` — the mint counters SeaDrop reads
+  before every drop mint.
+- The eight owner-only configuration forwarders, mirroring
+  `ERC721SeaDrop`, each relaying to the allowed SeaDrop contract:
+  `updatePublicDrop`, `updateCreatorPayoutAddress`, `updateAllowList`,
+  `updateTokenGatedDrop`, `updateDropURI`, `updateAllowedFeeRecipient`,
+  `updateSignedMintValidationParams`, `updatePayer`.
 - `updateAllowedSeaDrop(address[], bool)` — owner-only; adds or removes
-  the SeaDrop contracts allowed to call `mintSeaDrop`.
+  the SeaDrop contracts allowed to call `mintSeaDrop`. (v3 also keeps
+  the one-argument `updateAllowedSeaDrop(address[])` overload.)
 - `getAllowedSeaDrop()` / `isAllowedSeaDrop(address)` — read the allowlist.
+- A legacy four-argument `mintSeaDrop` overload from the v1/v2 design
+  remains in the source as dead code. SeaDrop 1.0 never calls it; it is
+  kept only so the older deployments' history stays readable.
 
 **Which system governs which door:**
 
@@ -195,11 +246,13 @@ SeaDrop's own `ERC721ContractMetadata` — a different token base than this
 contract's OpenZeppelin v5 ERC721 + ERC2981. Inheriting it would have
 meant replacing the token base and rewriting the existing mint logic
 (reserve, phases, ERC-6551 / ERC-8004 wiring). Instead, this contract
-implements the SeaDrop token interface surface that SeaDrop actually
-calls on a creator-owned token contract — `mintSeaDrop`,
-`updateAllowedSeaDrop`, `getAllowedSeaDrop` — and routes it into the
-existing internal mint path. The declared interface is that subset, so
-its ERC-165 ID is the ID of the subset, documented here as such.
+implements the SeaDrop token interface directly on its own base and
+routes it into the existing internal mint path. Since v3 it implements
+the complete surface — the mint entry point SeaDrop calls,
+`getMintStats`, and all eight configuration forwarders — and
+`supportsInterface` reports the standard SeaDrop token interface ID
+`0x1890fe8e`. (v1 and v2 implemented only part of this surface, which
+is why v2 could never host an OpenSea drop; see Deployment history.)
 
 **⚠️ Deploy-time — no SeaDrop address is hardcoded, on purpose.** Nothing
 in this contract names a SeaDrop address. At deploy time, verify the real
@@ -399,8 +452,8 @@ with the token's owner observed at call time;
 `withdraw()` moving all proceeds to pixel's wallet; the owner
 reserve — a specific ID minted free to pixel's wallet while the mint is
 closed (with its ERC-6551 account created), owner-only enforcement, the
-16th reserve reverting, the public mint skipping a reserved ID, and
-reserve + public mints together never passing 444 (429 public at full
+31st reserve reverting, the public mint skipping a reserved ID, and
+reserve + public mints together never passing 444 (414 public at full
 reserve); and the whitelist — the mint starting in the Closed phase with
 a default per-wallet cap of 1, a non-whitelisted wallet reverting in the
 Whitelist phase, a whitelisted wallet minting at the same price with its

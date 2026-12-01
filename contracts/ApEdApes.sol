@@ -9,22 +9,26 @@ import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 
 /// @notice ERC-6551 Registry interface (canonical registry, EIP-6551).
 ///         createAccount / account take the 5-argument form:
-///         (implementation, chainId, tokenContract, tokenId, salt).
+///         (implementation, salt, chainId, tokenContract, tokenId) —
+///         selectors 0x8a54c52f (createAccount) and 0x246a0021 (account)
+///         on the canonical registry. (Fixed 2026-11-30: the original
+///         declaration used the wrong argument order and bricked every
+///         mint on the first deployed contract.)
 interface IERC6551Registry {
     function createAccount(
         address implementation,
+        bytes32 salt,
         uint256 chainId,
         address tokenContract,
-        uint256 tokenId,
-        uint256 salt
+        uint256 tokenId
     ) external returns (address account);
 
     function account(
         address implementation,
+        bytes32 salt,
         uint256 chainId,
         address tokenContract,
-        uint256 tokenId,
-        uint256 salt
+        uint256 tokenId
     ) external view returns (address account);
 }
 
@@ -52,6 +56,82 @@ interface ISeaDropToken {
     ) external;
 
     function getAllowedSeaDrop() external view returns (address[] memory);
+}
+
+/// @notice SeaDrop drop-configuration structs, declared exactly as
+///         ProjectOpenSea/seadrop's SeaDropStructs defines them (field
+///         order and types are ABI-significant — the tuple encodings
+///         are part of the function selectors SeaDrop exposes).
+struct PublicDrop {
+    uint80 mintPrice;
+    uint48 startTime;
+    uint48 endTime;
+    uint16 maxTotalMintableByWallet;
+    uint16 feeBps;
+    bool restrictFeeRecipients;
+}
+
+struct TokenGatedDropStage {
+    uint80 mintPrice;
+    uint16 maxTotalMintableByWallet;
+    uint48 startTime;
+    uint48 endTime;
+    uint8 dropStageIndex;
+    uint32 maxTokenSupplyForStage;
+    uint16 feeBps;
+    bool restrictFeeRecipients;
+}
+
+struct AllowListData {
+    bytes32 merkleRoot;
+    string[] publicKeyURIs;
+    string allowListURI;
+}
+
+struct SignedMintValidationParams {
+    uint80 minMintPrice;
+    uint24 maxMaxTotalMintableByWallet;
+    uint40 minStartTime;
+    uint40 maxEndTime;
+    uint40 maxMaxTokenSupplyForStage;
+    uint16 minFeeBps;
+    uint16 maxFeeBps;
+}
+
+/// @notice The SeaDrop CONTRACT's configuration surface (ProjectOpenSea/
+///         seadrop's ISeaDrop): the update functions a token contract
+///         calls to register its drop stages, payout address, and mint
+///         rules on SeaDrop. Every one of them is keyed to msg.sender —
+///         SeaDrop records the configuration under the CALLING token
+///         contract's address — so they can only ever be reached through
+///         this contract's owner-only forwarders (see the SeaDrop
+///         section below). This is the surface v2 was missing: without
+///         a token-side forwarder, no drop stage could ever be set.
+interface ISeaDrop {
+    function updatePublicDrop(PublicDrop calldata publicDrop) external;
+
+    function updateAllowList(AllowListData calldata allowListData) external;
+
+    function updateTokenGatedDrop(
+        address allowedNftToken,
+        TokenGatedDropStage calldata dropStage
+    ) external;
+
+    function updateDropURI(string calldata dropURI) external;
+
+    function updateCreatorPayoutAddress(address payoutAddress) external;
+
+    function updateAllowedFeeRecipient(
+        address feeRecipient,
+        bool allowed
+    ) external;
+
+    function updateSignedMintValidationParams(
+        address signer,
+        SignedMintValidationParams calldata signedMintValidationParams
+    ) external;
+
+    function updatePayer(address payer, bool allowed) external;
 }
 
 /// @notice Adapter8004 interface (Unruggable's ERC-8004 adapter) — the
@@ -119,7 +199,7 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
     // SwampAgentsV2 build).
     // ------------------------------------------------------------------
     uint256 public constant MAX_SUPPLY = 444;
-    uint256 public constant MAX_RESERVE = 15; // owner reserve cap — pixel's own set-aside
+    uint256 public constant MAX_RESERVE = 30; // owner reserve cap — pixel's own set-aside (raised 15 -> 30, pixel's ruling 2026-11-30)
     address public constant ERC6551_REGISTRY = 0x000000006551c19487814612e58FE06813775758;
     address public constant ERC6551_IMPLEMENTATION = 0x9d8Ee22f8E09965cb97faF6AeAB11b8B4098D5Ec;
     uint256 public constant TBA_SALT = 0;
@@ -167,6 +247,14 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
     ///         against wlPerWallet. Removing a wallet from the list does
     ///         not reset its count.
     mapping(address wallet => uint256) public wlMinted;
+
+    /// @notice Total tokens ever minted TO each address, across every
+    ///         mint path (direct, whitelist, reserve, SeaDrop). Feeds
+    ///         getMintStats, which SeaDrop reads to enforce its
+    ///         per-wallet drop caps. Counts mints, not current holdings:
+    ///         transfers do not change it (the semantics of upstream
+    ///         ERC721SeaDrop's _numberMinted).
+    mapping(address wallet => uint256) private _numMinted;
 
     /// @notice Per-wallet mint cap during the Whitelist phase.
     uint256 public wlPerWallet = 1;
@@ -342,6 +430,11 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
     ///         fallback (see its note on the delegation that then
     ///         applies).
     function _issueToken(address to, uint256 tokenId) internal {
+        // Count the mint before any external call or assignment, so
+        // getMintStats is already correct if a receiver hook re-enters
+        // a SeaDrop mint (upstream's stated reason for updating the
+        // numbers before _safeMint).
+        _numMinted[to]++;
         if (agentAdapter != address(0) && agentRegistry != address(0)) {
             _registerWithAdapter(tokenId, _agentURI(tokenId));
         }
@@ -375,8 +468,8 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
     ///         reserved and mints it to pixel's wallet (the payout /
     ///         royalty address) at no charge, creating its ERC-6551
     ///         account exactly as a public mint does. At most MAX_RESERVE
-    ///         (15) reserve mints ever; they count toward the 444 cap, so
-    ///         a full reserve leaves 429 for the public mint. Works
+    ///         (30) reserve mints ever; they count toward the 444 cap, so
+    ///         a full reserve leaves 414 for the public mint. Works
     ///         whether or not the public mint is open — the reserve is
     ///         pixel's own set-aside, taken before or during the sale.
     ///         Which IDs are reserved is pixel's pick at call time; no ID
@@ -468,6 +561,65 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
         emit SeaDropMinted(msg.sender, minter, feeRecipient, totalQuantity);
     }
 
+    /// @notice Mint via SeaDrop — the signature the deployed SeaDrop
+    ///         contract actually calls (INonFungibleSeaDropToken:
+    ///         mintSeaDrop(address,uint256), selector 0x64869dad,
+    ///         verified present in the deployed SeaDrop's bytecode;
+    ///         the legacy four-argument overload above is never called
+    ///         by it). Only callable by a SeaDrop contract the owner
+    ///         has allowed. Mints `quantity` tokens to `minter` through
+    ///         the same internal path as every other mint: lowest
+    ///         available unreserved ID, 444 cap, ERC-8004 registration
+    ///         and ERC-6551 account per token.
+    /// @dev Payment is deliberately NOT checked here: SeaDrop collects
+    ///      the buyer's payment itself (exactly quantity × the stage's
+    ///      mintPrice, enforced by SeaDrop's _checkCorrectPayment),
+    ///      calls this function with no value, and then splits the
+    ///      payment from its own balance — feeBps to the fee recipient,
+    ///      the rest to the creator payout address registered for this
+    ///      contract (see updateCreatorPayoutAddress). Nothing about
+    ///      the money touches this contract on the SeaDrop path.
+    ///      Declared payable to match upstream's interface; the
+    ///      deployed SeaDrop sends no value.
+    function mintSeaDrop(address minter, uint256 quantity)
+        external
+        payable
+        nonReentrant
+    {
+        require(_allowedSeaDrop[msg.sender], "ApEd: caller is not an allowed SeaDrop");
+        require(quantity > 0, "ApEd: quantity is zero");
+        require(totalMinted + quantity <= MAX_SUPPLY, "ApEd: supply cap reached");
+
+        for (uint256 i = 0; i < quantity; i++) {
+            uint256 tokenId = _claimNextPublicId();
+            totalMinted++;
+            _issueToken(minter, tokenId);
+        }
+        // The feeRecipient argument of the legacy overload does not
+        // exist in this signature — SeaDrop knows its fee recipient
+        // and records it in its own SeaDropMint event; address(0)
+        // here only marks "not applicable" in ours.
+        emit SeaDropMinted(msg.sender, minter, address(0), quantity);
+    }
+
+    /// @notice Mint statistics SeaDrop reads before every drop mint
+    ///         (INonFungibleSeaDropToken.getMintStats): how many tokens
+    ///         were ever minted to `minter`, the total minted across
+    ///         all paths, and the collection cap. SeaDrop enforces its
+    ///         stages' maxTotalMintableByWallet and the supply cap
+    ///         against these numbers.
+    function getMintStats(address minter)
+        external
+        view
+        returns (
+            uint256 minterNumMinted,
+            uint256 currentTotalSupply,
+            uint256 maxSupply
+        )
+    {
+        return (_numMinted[minter], totalMinted, MAX_SUPPLY);
+    }
+
     /// @notice Allow or disallow SeaDrop contracts to call mintSeaDrop.
     ///         Owner-only. Setting `allowed` true adds each listed
     ///         address (duplicates are ignored); false removes them.
@@ -505,6 +657,153 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
         return _allowedSeaDrop[seaDrop];
     }
 
+    /// @notice Replace the allowed SeaDrop set outright — the one-
+    ///         argument form upstream's INonFungibleSeaDropToken
+    ///         declares (the two-argument overload above toggles
+    ///         individual entries and is kept for compatibility).
+    ///         Owner-only; mirrors ERC721SeaDrop's replace semantics.
+    function updateAllowedSeaDrop(address[] calldata allowedSeaDrop)
+        external
+        onlyOwner
+    {
+        for (uint256 i = 0; i < _enumeratedAllowedSeaDrop.length; i++) {
+            _allowedSeaDrop[_enumeratedAllowedSeaDrop[i]] = false;
+            emit AllowedSeaDropUpdated(_enumeratedAllowedSeaDrop[i], false);
+        }
+        delete _enumeratedAllowedSeaDrop;
+        for (uint256 i = 0; i < allowedSeaDrop.length; i++) {
+            address seaDrop = allowedSeaDrop[i];
+            if (!_allowedSeaDrop[seaDrop]) {
+                _allowedSeaDrop[seaDrop] = true;
+                _enumeratedAllowedSeaDrop.push(seaDrop);
+            }
+            emit AllowedSeaDropUpdated(seaDrop, true);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SeaDrop drop configuration — the token-side forwarders (v3).
+    //
+    // SeaDrop keys every drop record to the token contract's address
+    // and only accepts configuration calls FROM the token contract
+    // itself (its update functions take no contract argument — the
+    // caller is the key — and they first check that the caller reports
+    // the INonFungibleSeaDropToken interface, 0x1890fe8e, via ERC-165;
+    // that ID is present in the deployed SeaDrop's bytecode and this
+    // contract now claims it in supportsInterface). The forwarders
+    // below are this contract calling SeaDrop on its own behalf,
+    // gated exactly as upstream's ERC721SeaDrop gates them: the owner
+    // calls, and the target must be an owner-allowed SeaDrop contract.
+    // Without them (the v2 gap) no stage, payout address, or allowlist
+    // could ever be registered, and the OpenSea drop could never open.
+    // ------------------------------------------------------------------
+
+    /// @dev The forwarders' shared gate, mirroring upstream's
+    ///      _onlyAllowedSeaDrop: configuration may only be written to
+    ///      a SeaDrop contract the owner has allowed to mint here.
+    function _requireAllowedSeaDrop(address seaDrop) internal view {
+        require(_allowedSeaDrop[seaDrop], "ApEd: SeaDrop is not allowed");
+    }
+
+    /// @notice Set (or replace) the public drop stage for this
+    ///         collection on SeaDrop: price, start/end, per-wallet
+    ///         cap, and SeaDrop's fee terms. Owner-only. This is the
+    ///         call that gives the OpenSea mint button something
+    ///         behind it — SeaDrop's mintPublic reads exactly this
+    ///         record (SeaDrop.getPublicDrop(address(this))).
+    function updatePublicDrop(address seaDrop, PublicDrop calldata publicDrop)
+        external
+        onlyOwner
+    {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updatePublicDrop(publicDrop);
+    }
+
+    /// @notice Set the address SeaDrop pays this collection's mint
+    ///         proceeds to. Owner-only. REQUIRED before any paid drop
+    ///         mint: SeaDrop reverts the mint if no creator payout
+    ///         address is registered (CreatorPayoutAddressCannotBe-
+    ///         ZeroAddress). With the stage's feeBps at zero the full
+    ///         price of every SeaDrop mint lands here.
+    function updateCreatorPayoutAddress(address seaDrop, address payout)
+        external
+        onlyOwner
+    {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updateCreatorPayoutAddress(payout);
+    }
+
+    /// @notice Set the allow-list data for this collection on SeaDrop
+    ///         (merkle root + list URIs) for allowlist-stage mints.
+    ///         Owner-only; mirrors ERC721SeaDrop.
+    function updateAllowList(address seaDrop, AllowListData calldata allowListData)
+        external
+        onlyOwner
+    {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updateAllowList(allowListData);
+    }
+
+    /// @notice Set a token-gated drop stage for this collection on
+    ///         SeaDrop. Owner-only; mirrors ERC721SeaDrop.
+    function updateTokenGatedDrop(
+        address seaDrop,
+        address allowedNftToken,
+        TokenGatedDropStage calldata dropStage
+    ) external onlyOwner {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updateTokenGatedDrop(allowedNftToken, dropStage);
+    }
+
+    /// @notice Set the drop URI for this collection on SeaDrop.
+    ///         Owner-only; mirrors ERC721SeaDrop.
+    function updateDropURI(address seaDrop, string calldata dropURI)
+        external
+        onlyOwner
+    {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updateDropURI(dropURI);
+    }
+
+    /// @notice Allow or disallow a fee recipient for this collection's
+    ///         restricted SeaDrop stages. Owner-only; mirrors
+    ///         ERC721SeaDrop. (With restrictFeeRecipients false on a
+    ///         stage, any non-zero fee recipient is accepted and this
+    ///         list is not consulted.)
+    function updateAllowedFeeRecipient(
+        address seaDrop,
+        address feeRecipient,
+        bool allowed
+    ) external onlyOwner {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updateAllowedFeeRecipient(feeRecipient, allowed);
+    }
+
+    /// @notice Set the signed-mint validation bounds for a signer on
+    ///         SeaDrop. Owner-only; mirrors ERC721SeaDrop.
+    function updateSignedMintValidationParams(
+        address seaDrop,
+        address signer,
+        SignedMintValidationParams calldata signedMintValidationParams
+    ) external onlyOwner {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updateSignedMintValidationParams(
+            signer,
+            signedMintValidationParams
+        );
+    }
+
+    /// @notice Allow or disallow a payer to mint on another wallet's
+    ///         behalf through SeaDrop. Owner-only; mirrors
+    ///         ERC721SeaDrop.
+    function updatePayer(address seaDrop, address payer, bool allowed)
+        external
+        onlyOwner
+    {
+        _requireAllowedSeaDrop(seaDrop);
+        ISeaDrop(seaDrop).updatePayer(payer, allowed);
+    }
+
     // ------------------------------------------------------------------
     // ERC-6551 token-bound accounts
     // ------------------------------------------------------------------
@@ -514,10 +813,10 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
     function tokenAccount(uint256 tokenId) public view returns (address) {
         return IERC6551Registry(ERC6551_REGISTRY).account(
             ERC6551_IMPLEMENTATION,
+            bytes32(TBA_SALT),
             block.chainid,
             address(this),
-            tokenId,
-            TBA_SALT
+            tokenId
         );
     }
 
@@ -532,10 +831,10 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
     function _createTokenAccount(uint256 tokenId) internal returns (address account) {
         account = IERC6551Registry(ERC6551_REGISTRY).createAccount(
             ERC6551_IMPLEMENTATION,
+            bytes32(TBA_SALT),
             block.chainid,
             address(this),
-            tokenId,
-            TBA_SALT
+            tokenId
         );
         // ERC-721T: record the ape's own account on Base in its onchain
         // profile, under the profile's Base address key. Every mint path
@@ -801,6 +1100,14 @@ contract ApEdApes is ERC721, ERC2981, Ownable, ReentrancyGuard, IERC8048Metadata
     {
         return
             interfaceId == type(ISeaDropToken).interfaceId ||
+            // INonFungibleSeaDropToken (ProjectOpenSea/seadrop) — the
+            // interface the deployed SeaDrop checks on the token
+            // contract before accepting any drop-configuration call
+            // (onlyINonFungibleSeaDropToken). The ID is the XOR of the
+            // interface's eleven function selectors, verified present
+            // in the deployed SeaDrop's bytecode (8 occurrences);
+            // every one of those functions is implemented above.
+            interfaceId == 0x1890fe8e ||
             interfaceId == 0xdf670be1 || // ERC-8048 (IERC8048Metadata), per EIP-8048
             interfaceId == 0x49064906 || // ERC-4906 (metadata-update signalling)
             super.supportsInterface(interfaceId);
